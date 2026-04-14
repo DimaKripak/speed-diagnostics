@@ -3,13 +3,15 @@ package uart
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type UART struct {
 	port string
 	file *os.File
+	fd   int
 
 	sent           bool
 	waitingStatus  bool
@@ -18,26 +20,89 @@ type UART struct {
 	responseCount int
 }
 
-// 🔧 создание и настройка порта
+// 🔧 настройка через termios
 func New(port string) (*UART, error) {
-	u := &UART{port: port}
-
-	cmd := exec.Command("bash", "-c",
-		"stty -F "+port+" 115200 cs8 parenb cmspar -crtscts raw -echo min 0 time 10")
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("stty error: %w", err)
-	}
-
-	f, err := os.OpenFile(port, os.O_RDWR, 0666)
+	f, err := os.OpenFile(port, os.O_RDWR|unix.O_NOCTTY, 0666)
 	if err != nil {
 		return nil, err
 	}
 
-	u.file = f
+	u := &UART{
+		port: port,
+		file: f,
+		fd:   int(f.Fd()),
+	}
+
+	err = u.configure()
+	if err != nil {
+		return nil, err
+	}
+
 	return u, nil
 }
 
-// 📥 фоновое чтение
+func (u *UART) configure() error {
+	t, err := unix.IoctlGetTermios(u.fd, unix.TCGETS)
+	if err != nil {
+		return err
+	}
+
+	// 115200
+	t.Ispeed = unix.B115200
+	t.Ospeed = unix.B115200
+
+	// 8N1 + включаем parity + CMSPAR
+	t.Cflag &^= unix.CSIZE
+	t.Cflag |= unix.CS8 | unix.CREAD | unix.CLOCAL
+	t.Cflag |= unix.PARENB | unix.CMSPAR
+	t.Cflag &^= unix.CSTOPB
+
+	// raw mode
+	t.Lflag &^= unix.ICANON | unix.ECHO | unix.ECHOE | unix.ISIG
+	t.Iflag &^= unix.IXON | unix.IXOFF | unix.ICRNL
+	t.Oflag &^= unix.OPOST
+
+	// VMIN / VTIME
+	t.Cc[unix.VMIN] = 0
+	t.Cc[unix.VTIME] = 10
+
+	return unix.IoctlSetTermios(u.fd, unix.TCSETS, t)
+}
+
+// 📤 переключение parity
+
+func (u *UART) setMark() error {
+	t, _ := unix.IoctlGetTermios(u.fd, unix.TCGETS)
+	t.Cflag |= unix.PARODD // MARK
+	return unix.IoctlSetTermios(u.fd, unix.TCSETS, t)
+}
+
+func (u *UART) setSpace() error {
+	t, _ := unix.IoctlGetTermios(u.fd, unix.TCGETS)
+	t.Cflag &^= unix.PARODD // SPACE
+	return unix.IoctlSetTermios(u.fd, unix.TCSETS, t)
+}
+
+// 📤 отправка
+
+func (u *UART) SendSpace(b byte) error {
+	if err := u.setSpace(); err != nil {
+		return err
+	}
+	_, err := u.file.Write([]byte{b})
+	return err
+}
+
+func (u *UART) SendMark(b byte) error {
+	if err := u.setMark(); err != nil {
+		return err
+	}
+	_, err := u.file.Write([]byte{b})
+	return err
+}
+
+// 📥 чтение
+
 func (u *UART) StartReader() {
 	go func() {
 		buf := make([]byte, 256)
@@ -53,30 +118,20 @@ func (u *UART) StartReader() {
 
 				fmt.Printf("[%02X] %02X ", u.currentAddress, b)
 
-				// 📌 получили 0x35 → отправляем команду 9
 				if b == 0x35 && !u.sent {
 					u.sent = true
 					u.waitingStatus = true
 
 					fmt.Printf("\n[%02X] → sending 09\n", u.currentAddress)
-
-					err := u.SendSpace(0x09)
-					if err != nil {
-						fmt.Println("send error:", err)
-					}
-
+					u.SendSpace(0x09)
 					continue
 				}
 
-				// 📌 получили статус
 				if u.waitingStatus {
 					u.waitingStatus = false
-
 					u.responseCount++
 
-					fmt.Printf("\n[%02X] → parsing status\n", u.currentAddress)
-					fmt.Printf("[%02X] BIN: %08b\n", u.currentAddress, b)
-
+					fmt.Printf("\n[%02X] BIN: %08b\n", u.currentAddress, b)
 					parseStatus(b)
 				}
 			}
@@ -84,55 +139,24 @@ func (u *UART) StartReader() {
 	}()
 }
 
-// 📤 отправка (9-й бит = 0)
-func (u *UART) SendSpace(b byte) error {
-	cmd := exec.Command("bash", "-c",
-		"stty -F "+u.port+" parenb cmspar -parodd")
-	if err := cmd.Run(); err != nil {
-		return err
-	}
+// 🔄 state
 
-	_, err := u.file.Write([]byte{b})
-	return err
-}
-
-// 📤 отправка (9-й бит = 1)
-func (u *UART) SendMark(b byte) error {
-	cmd := exec.Command("bash", "-c",
-		"stty -F "+u.port+" parenb cmspar parodd")
-	if err := cmd.Run(); err != nil {
-		return err
-	}
-
-	_, err := u.file.Write([]byte{b})
-	return err
-}
-
-// 🔄 сброс состояния протокола
 func (u *UART) ResetState() {
 	u.sent = false
 	u.waitingStatus = false
 }
 
-// 📍 установка текущего адреса
 func (u *UART) SetCurrentAddress(addr byte) {
 	u.currentAddress = addr
 }
 
-// 🔚 закрытие порта
-func (u *UART) Close() {
-	if u.file != nil {
-		u.file.Close()
-	}
-}
+// 🚀 speed test
 
-// 📊 результат теста скорости
 type SpeedResult struct {
 	Count int
 	AvgMs float64
 }
 
-// 🚀 тест скорости опроса
 func (u *UART) RunSpeedTest(duration time.Duration) SpeedResult {
 	start := time.Now()
 
@@ -147,23 +171,20 @@ func (u *UART) RunSpeedTest(duration time.Duration) SpeedResult {
 		u.ResetState()
 		u.SetCurrentAddress(addr)
 
-		err := u.SendSpace(addr)
-		if err != nil {
-			fmt.Println("send error:", err)
-		}
+		u.SendSpace(addr)
 
 		index = (index + 1) % len(addresses)
 
-		// минимальная пауза (нагрузка на UART)
-		time.Sleep(1 * time.Millisecond)
+		// меньше задержка → быстрее тест
+		time.Sleep(200 * time.Microsecond)
 	}
 
-	totalTime := float64(duration.Milliseconds())
+	total := float64(duration.Milliseconds())
 	count := u.responseCount
 
 	avg := 0.0
 	if count > 0 {
-		avg = totalTime / float64(count)
+		avg = total / float64(count)
 	}
 
 	return SpeedResult{
@@ -172,17 +193,25 @@ func (u *UART) RunSpeedTest(duration time.Duration) SpeedResult {
 	}
 }
 
-// 📊 разбор статуса
+// 🔚 close
+
+func (u *UART) Close() {
+	if u.file != nil {
+		u.file.Close()
+	}
+}
+
+// 📊 статус
+
 func parseStatus(b byte) {
-	fmt.Printf("Status byte: %02X\n", b)
+	fmt.Printf("Status: %02X\n", b)
 
 	fmt.Printf("WDT: %v\n", (b>>7)&1 == 1)
 	fmt.Printf("Power: %v\n", (b>>6)&1 == 1)
-	fmt.Printf("Freq data: %v\n", (b>>5)&1 == 1)
-	fmt.Printf("EEPROM write: %v\n", (b>>4)&1 == 1)
+	fmt.Printf("Freq: %v\n", (b>>5)&1 == 1)
+	fmt.Printf("EEPROM: %v\n", (b>>4)&1 == 1)
 	fmt.Printf("Overload: %v\n", (b>>3)&1 == 1)
 	fmt.Printf("Mid-wave: %v\n", (b>>2)&1 == 1)
-	fmt.Printf("Load data: %v\n", (b>>1)&1 == 1)
-	fmt.Printf("Diagnostics: %v\n", b&1 == 1)
-	fmt.Println()
+	fmt.Printf("Load: %v\n", (b>>1)&1 == 1)
+	fmt.Printf("Diag: %v\n\n", b&1 == 1)
 }
